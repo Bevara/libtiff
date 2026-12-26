@@ -1,19 +1,21 @@
 {
     "name": "libtiff",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "description": "TIFF and GeoTIFF image decoder",
     "filters": [
         "tiffdec",
-        "rftiff"
+        "rftiff",
+        "tiffpieces"
     ],
-    "help": "This filter decodes TIFF images using libtiff: scans, photographs, elevations, maps and satellite pictures (GeoTIFF).",
+    "help": "This filter decodes TIFF images using libtiff: scans, photographs, elevations, maps and satellite pictures (GeoTIFF). What is in JPEG is decoded by libjpeg.",
     "support": [
         "image"
     ],
     "sources": "https://bevara.ddns.net/sources/libtiff.accessor",
     "filter_source": {
         "tiffdec": "dec_tiff.c",
-        "rftiff": "reframe_tiff.c"
+        "rftiff": "reframe_tiff.c",
+        "tiffpieces": "dec_tiff.c"
     },
     "extension": {
         "tif": "img",
@@ -49,7 +51,7 @@
     },
     "patents": {
         "status": "expired",
-        "note": "TIFF (LZW), 2004; JPEG baseline; Zstandard is royalty-free",
+        "note": "TIFF (LZW), 2004; Zstandard is royalty-free; JPEG is decoded by another filter",
         "checked": "2026-12-26"
     }
 }

@@ -8,21 +8,21 @@
 #ifndef TIFF_VIEW_H
 #define TIFF_VIEW_H
 
-#ifdef __EMSCRIPTEN__
 #include <tiff/tiffio.h>
-#else
-#include <tiffio.h>
-#endif
+#include "tiff_jpeg.h"
 
 typedef struct
 {
 	unsigned int width, height;
 	unsigned char *rgb;      /* to be freed */
+	void *begun;             /* while it waits */
 } TiffView;
 
 /* 1 if it drew the picture, 0 if TIFFReadRGBAImage is to do it, -1 if memory
  * lacks, -2 if the file is damaged or of a kind that is not read. The current
- * directory is the first one after 0. */
-int tiff_view(TIFF *tif, TiffView *out);
+ * directory is the first one after 0. 2 while a piece in JPEG is away: it is then
+ * called again, or tiff_view_stop(). out is all zero the first time. */
+int tiff_view(TIFF *tif, TiffJpeg *jpeg, TiffView *out);
+void tiff_view_stop(TiffView *out);
 
 #endif

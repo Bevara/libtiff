@@ -11,6 +11,10 @@ This filter decodes TIFF pictures using libtiff: scans, photographs, and the map
 
 The first picture of the file is shown.
 
+JPEG is not decoded here: the strips or tiles are sent to the filter `libjpeg`, which is
+loaded for them only, and come back as pixels. Old-style JPEG (compression 6) is put back
+together as one JPEG first; it is not read when its colours are in separate planes.
+
 ## Maps and measures
 
 A file with a place on Earth (GeoTIFF, cloud optimized or not), a picture whose
@@ -36,7 +40,9 @@ file, not a measure of it.
 **Checked** against GDAL 3.12: the means of 235 files are the same, before colours
 (GDAL's and rasterio's test files, and the signals). Two damaged files are read
 further than GDAL does, and two differ on infinite or extreme values. 28,000 damaged
-files were read under AddressSanitizer without a fault.
+files were read under AddressSanitizer without a fault, and 24,000 more with their JPEG
+strips and tiles. 59 pictures, among them the samples of LibTIFF, are the same as when the filter had
+its own JPEG decoder; two in old-style JPEG have smoother colours.
 
 ## Requirements
 

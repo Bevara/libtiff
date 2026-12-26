@@ -8,23 +8,20 @@ add_definitions(-fpic)
 SET(LIBTIFF_SRC
         ${CMAKE_CURRENT_SOURCE_DIR}/reframe_tiff.c
         ${CMAKE_CURRENT_SOURCE_DIR}/dec_tiff.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/tile_pipe.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/tiff_jpeg.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/jpeg_join.c
         ${CMAKE_CURRENT_SOURCE_DIR}/tiff_view.c
         ${CMAKE_CURRENT_SOURCE_DIR}/tiff_stubs.c
         ${CMAKE_CURRENT_SOURCE_DIR}/zstddeclib.c
 )
 
-# libtiff.a calls libjpeg for the pictures in JPEG, and zstd, whose decoder is
-# zstddeclib.c, in a single file; zlib is emscripten's port.
-#
-# Its JPEG part refuses damaged data with setjmp/longjmp. With
-# SUPPORT_LONGJMP=wasm, when compiling libtiff as when linking, and the two
-# objects of libruntime.a that implement it, all of it stays in the module: the
-# solvers export nothing for it. -Bsymbolic keeps the module on its own symbols
-# when the solver has some of the same name.
+# libtiff.a is built without its JPEG codec: tiff_jpeg.c has another one, that
+# leaves the JPEG strips and tiles to the decoder of that format, and stands for
+# libjpeg under the old-style JPEG. zstd's decoder is zstddeclib.c, in a single
+# file, and zlib is in the solver.
 SET(LIBTIFF_LIB
         ${CMAKE_CURRENT_SOURCE_DIR}/lib/libtiff.a
-        ${CMAKE_CURRENT_SOURCE_DIR}/lib/libjpeg.a
-        ${CMAKE_CURRENT_SOURCE_DIR}/lib/libruntime.a
 )
 
 SET(LIBTIFF_INC
@@ -32,11 +29,15 @@ SET(LIBTIFF_INC
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
+# the codec is written with the private headers of libtiff
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/tiff_jpeg.c PROPERTIES
+        COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/include/tiff -I${CMAKE_CURRENT_SOURCE_DIR}/include/tiff/private -I${CMAKE_CURRENT_SOURCE_DIR}/include/jpeg")
+
 add_filter(libtiff
         "${LIBTIFF_SRC}"
         "${LIBTIFF_LIB}"
         []
         ""
         "${LIBTIFF_INC}"
-        "-s USE_ZLIB=1 -lz -s SUPPORT_LONGJMP=wasm -Wl,-Bsymbolic"
+        "-Wl,-Bsymbolic"
         "1")

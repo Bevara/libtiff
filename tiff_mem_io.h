@@ -14,6 +14,7 @@ typedef struct
 	const unsigned char *data;
 	tmsize_t size;
 	toff_t offset;
+	struct TiffJpeg *jpeg; /* what reads JPEG for libtiff, see tiff_jpeg.h */
 } TiffMemHandle;
 
 static tmsize_t tiffmem_read(thandle_t h, void *buf, tmsize_t n)

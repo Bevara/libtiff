@@ -32,6 +32,8 @@ typedef struct
 	uint64_t offset;
 } Level;
 
+typedef struct { uint32_t tiled, bw, bh, across, down; tmsize_t size; } Blocks;
+
 typedef enum { S_NONE, S_U8, S_I8, S_U16, S_I16, S_U32, S_I32, S_U64, S_I64, S_F16, S_F32, S_F64, S_CI16, S_CF32, S_CF64 } Kind;
 
 typedef struct
@@ -48,6 +50,16 @@ typedef struct
 	unsigned int step, w, h;    /* pixels per pixel, and the size of the picture */
 	float *sum, *weight;        /* the mean of each value; how much there was */
 	unsigned char *mask;        /* of the level, a byte per pixel, or NULL */
+	double narrow;
+	int flip;
+	/* how far the reading is: plane of block */
+	Blocks blocks;
+	TiffJpeg *jpeg;             /* NULL when libtiff reads the blocks */
+	unsigned char *buf;
+	uint32_t block;
+	unsigned int part;
+	tmsize_t there;
+	size_t good;
 } View;
 
 static Kind kind_of(const Level *l)
@@ -204,8 +216,6 @@ static void choose(TIFF *tif, Level *best, uint32_t want, uint64_t *mask)
 /* Reading                                                                   */
 /* ------------------------------------------------------------------------- */
 
-typedef struct { uint32_t tiled, bw, bh, across, down; tmsize_t size; } Blocks;
-
 static int blocks(TIFF *tif, const Level *l, Blocks *b)
 {
 	memset(b, 0, sizeof(*b));
@@ -282,48 +292,90 @@ static int is_nodata(const View *v, double a)
 	return v->elevation && (a <= -32767 || a == -9999 || a >= 1e30);
 }
 
-static int read_values(View *v)
+/* A block of the picture; -1 while it is away. */
+static tmsize_t read_part(View *v, uint32_t index, uint32_t piece, size_t row, unsigned int samples, unsigned char *to)
+{
+	const Blocks *b = &v->blocks;
+	TiffPiece p;
+	int good;
+	if (!v->jpeg)
+		return read_block(v->tif, b, index, to);
+	switch (v->jpeg->take(v->jpeg->udta, piece, &p))
+	{
+	case PIECE_WAIT: return -1;
+	case PIECE_LOST: return 0;
+	default: break;
+	}
+	memset(to, 0, (size_t)b->size);
+	good = tiff_jpeg_copy(&p, to, (size_t)b->size, row, samples);
+	v->jpeg->drop(v->jpeg->udta);
+	return good ? b->size : 0;
+}
+
+/* 1, a refusal as tiff_view() has them, or 2 while a block is away. */
+static int read_values(View *v, TiffJpeg *jpeg)
 {
 	const Level *l = &v->level;
 	const size_t bytes = l->bits / 8;
 	const int apart = l->planar == PLANARCONFIG_SEPARATE && l->samples > 1;
 	const unsigned int planes = apart ? v->nb + (v->alpha >= 0) : 1;
 	Blocks b;
-	unsigned char *buf, *plane[4];
+	unsigned char *plane[4];
 	uint32_t i;
 	unsigned int k;
-	size_t good = 0;
 
-	if (!blocks(v->tif, l, &b))
-		return -2;
-	/* (what a tile holds for sure, whatever its samples) */
-	if ((size_t)b.size / b.bw / b.bh < bytes * (apart ? 1 : l->samples))
-		return -2;
-	buf = malloc((size_t)b.size * planes);
-	v->sum = calloc((size_t)v->w * v->h * v->nb, sizeof(float));
-	v->weight = calloc((size_t)v->w * v->h, sizeof(float));
-	if (!buf || !v->sum || !v->weight)
+	if (!v->buf)
 	{
-		free(buf);
-		return -1;
+		uint16_t how = 0;
+		if (!blocks(v->tif, l, &v->blocks))
+			return -2;
+		/* (what a tile holds for sure, whatever its samples) */
+		if ((size_t)v->blocks.size / v->blocks.bw / v->blocks.bh < bytes * (apart ? 1 : l->samples))
+			return -2;
+		v->buf = malloc((size_t)v->blocks.size * planes);
+		v->sum = calloc((size_t)v->w * v->h * v->nb, sizeof(float));
+		v->weight = calloc((size_t)v->w * v->h, sizeof(float));
+		if (!v->buf || !v->sum || !v->weight)
+			return -1;
+		v->there = v->blocks.size;
+		TIFFGetField(v->tif, TIFFTAG_COMPRESSION, &how);
+		if (how == COMPRESSION_JPEG)
+		{
+			int which[4] = {0, 0, 0, 0};
+			for (k = 0; k < planes && apart; k++)
+				which[k] = k < v->nb ? v->band[k] : v->alpha;
+			v->jpeg = jpeg;
+			tiff_jpeg_begin(jpeg, v->tif, which, planes, v->blocks.across * v->blocks.down);
+		}
 	}
+	b = v->blocks;
 	for (k = 0; k < planes; k++)
-		plane[k] = buf + (size_t)b.size * k;
-	for (i = 0; i < b.across * b.down; i++)
+		plane[k] = v->buf + (size_t)b.size * k;
+	for (i = v->block; i < b.across * b.down; i++)
 	{
 		const uint32_t x0 = i % b.across * b.bw, y0 = i / b.across * b.bh;
 		const size_t pixel = apart ? bytes : bytes * l->samples, row = pixel * b.bw;
-		tmsize_t n = b.size;
+		const unsigned char *buf = v->buf;
+		tmsize_t n;
 		uint32_t x, y;
-		for (k = 0; k < planes && n > 0; k++)
+		for (k = v->part; k < planes && v->there > 0; k++)
 		{
 			const int s = apart ? (k < v->nb ? v->band[k] : v->alpha) : 0;
-			const tmsize_t m = read_block(v->tif, &b, i + (uint32_t)s * b.across * b.down, plane[k]);
-			n = m < n ? m : n;
+			const tmsize_t m = read_part(v, i + (uint32_t)s * b.across * b.down, i * planes + k, row, apart ? 1 : l->samples, plane[k]);
+			if (m < 0 && v->jpeg)
+			{
+				v->block = i;
+				v->part = k;
+				return 2;
+			}
+			v->there = m < v->there ? m : v->there;
 		}
+		n = v->there;
+		v->there = b.size;
+		v->part = 0;
 		if (n <= 0)
 			continue;
-		good++;
+		v->good++;
 		for (y = 0; y < b.bh && y0 + y < l->height && (tmsize_t)((y + 1) * row) <= n; y++)
 			for (x = 0; x < b.bw && x0 + x < l->width; x++)
 			{
@@ -364,8 +416,7 @@ static int read_values(View *v)
 				v->weight[at] += (float)w;
 			}
 	}
-	free(buf);
-	if (!good)
+	if (!v->good)
 		return -2;
 	for (i = 0; i < v->w * v->h; i++)
 		if (v->weight[i] > 0)
@@ -631,7 +682,59 @@ static void no_data(View *v)
 	v->has_nodata = end != copy;
 }
 
-int tiff_view(TIFF *tif, TiffView *out)
+/* Colours, once everything was read; closes the view if it does not wait. */
+static int finish(View *v, TiffJpeg *jpeg, TiffView *out)
+{
+	int res = read_values(v, jpeg);
+	TIFF *tif = v->tif;
+	if (res == 2)
+		return 2;
+	if (res == 1)
+	{
+		out->rgb = malloc((size_t)v->w * v->h * 3);
+		if (!out->rgb || !colour(v, out->rgb, v->narrow))
+		{
+			free(out->rgb);
+			out->rgb = NULL;
+			res = -1;
+		}
+	}
+	if (res == 1)
+	{
+		out->width = v->w;
+		out->height = v->h;
+		if (v->flip)
+		{
+			unsigned int y;
+			size_t i;
+			for (y = 0; y < v->h / 2; y++)
+				for (i = 0; i < (size_t)v->w * 3; i++)
+				{
+					unsigned char *a = out->rgb + (size_t)y * v->w * 3 + i, *b = out->rgb + (size_t)(v->h - 1 - y) * v->w * 3 + i, t = *a;
+					*a = *b;
+					*b = t;
+				}
+		}
+	}
+	tiff_view_stop(out);
+	TIFFSetDirectory(tif, 0);
+	return res;
+}
+
+void tiff_view_stop(TiffView *out)
+{
+	View *v = out->begun;
+	if (!v)
+		return;
+	free(v->mask);
+	free(v->buf);
+	free(v->sum);
+	free(v->weight);
+	free(v);
+	out->begun = NULL;
+}
+
+int tiff_view(TIFF *tif, TiffJpeg *jpeg, TiffView *out)
 {
 	View v;
 	Level first;
@@ -639,11 +742,13 @@ int tiff_view(TIFF *tif, TiffView *out)
 	const void *keys = NULL;
 	uint32_t nscale, ntie, nmatrix, nkeys, want;
 	uint64_t mask = 0;
-	uint16_t nextra = 0, *extra = NULL;
+	uint16_t nextra = 0, *extra = NULL, how = 0;
 	double narrow = 1;
-	int flip = 0, usual, res, k;
+	int flip = 0, usual, k;
 	char why[1024];
 
+	if (out->begun)
+		return finish(out->begun, jpeg, out);
 	memset(out, 0, sizeof(*out));
 	memset(&v, 0, sizeof(v));
 	v.tif = tif;
@@ -656,6 +761,9 @@ int tiff_view(TIFF *tif, TiffView *out)
 	nkeys = unknown_tag(tif, TAG_GEO_KEYS, &keys);
 	v.geo = nscale >= 2 || nmatrix >= 16 || nkeys >= 4;
 	usual = TIFFRGBAImageOK(tif, why);
+	/* (which comes in one piece, whatever its strips) */
+	if (TIFFGetField(tif, TIFFTAG_COMPRESSION, &how) && how == COMPRESSION_OJPEG)
+		return 0;
 	if (usual && !v.geo && (uint64_t)first.width * first.height <= LARGE)
 		return 0;
 	/* what only libtiff turns into colours */
@@ -733,7 +841,10 @@ int tiff_view(TIFF *tif, TiffView *out)
 		return -1;
 	}
 	if (!TIFFSetSubDirectory(tif, v.level.offset))
+	{
+		free(v.mask);
 		return -2;
+	}
 	if (v.level.photometric == PHOTOMETRIC_YCBCR)
 		TIFFSetField(tif, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB);
 	if (v.level.photometric == PHOTOMETRIC_PALETTE)
@@ -752,40 +863,15 @@ int tiff_view(TIFF *tif, TiffView *out)
 	v.step = v.geo ? (longest(&v.level) - 1) / SIDE + 1 : (uint64_t)v.level.width * v.level.height > LARGE ? (longest(&v.level) - 1) / 8192 + 1 : 1;
 	v.w = (v.level.width - 1) / v.step + 1;
 	v.h = (v.level.height - 1) / v.step + 1;
-	if ((uint64_t)v.w * v.h > LARGE)
-		res = -1;
-	else
-		res = read_values(&v);
-	if (res == 1)
+	v.narrow = narrow;
+	v.flip = flip;
+	out->begun = (uint64_t)v.w * v.h > LARGE ? NULL : malloc(sizeof(v));
+	if (!out->begun)
 	{
-		out->rgb = malloc((size_t)v.w * v.h * 3);
-		if (!out->rgb || !colour(&v, out->rgb, narrow))
-		{
-			free(out->rgb);
-			out->rgb = NULL;
-			res = -1;
-		}
+		free(v.mask);
+		TIFFSetDirectory(tif, 0);
+		return -1;
 	}
-	if (res == 1)
-	{
-		out->width = v.w;
-		out->height = v.h;
-		if (flip)
-		{
-			unsigned int y;
-			size_t i;
-			for (y = 0; y < v.h / 2; y++)
-				for (i = 0; i < (size_t)v.w * 3; i++)
-				{
-					unsigned char *a = out->rgb + (size_t)y * v.w * 3 + i, *b = out->rgb + (size_t)(v.h - 1 - y) * v.w * 3 + i, t = *a;
-					*a = *b;
-					*b = t;
-				}
-		}
-	}
-	free(v.mask);
-	free(v.sum);
-	free(v.weight);
-	TIFFSetDirectory(tif, 0);
-	return res;
+	memcpy(out->begun, &v, sizeof(v));
+	return finish(out->begun, jpeg, out);
 }
