@@ -7,8 +7,10 @@
  */
 
 #include <gpac/filters.h>
+#include <stdlib.h>
 #include <string.h>
 #include "tiff_mem_io.h"
+#include "tiff_view.h"
 
 typedef struct
 {
@@ -113,11 +115,56 @@ static GF_Err tiffdec_process(GF_Filter *filter)
 		return GF_NON_COMPLIANT_BITSTREAM;
 	}
 
+	/* maps, elevations, measures and very large pictures; the others go on below */
+	{
+		TiffView view;
+		const int drawn = tiff_view(tif, &view);
+		if (drawn)
+			TIFFClose(tif);
+		if (drawn < 0)
+		{
+			GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[TIFF] %s\n", drawn == -1 ? "not enough memory for this picture" : "damaged picture, or of a kind that is not read"));
+			gf_filter_pid_drop_packet(ctx->ipid);
+			return drawn == -1 ? GF_OUT_OF_MEM : GF_NON_COMPLIANT_BITSTREAM;
+		}
+		if (drawn)
+		{
+			const u32 bpp = ctx->ofmt == GF_PIXEL_RGB ? 3 : 4;
+			u32 i;
+			gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(bpp == 3 ? GF_PIXEL_RGB : GF_PIXEL_RGBA));
+			gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_WIDTH, &PROP_UINT(view.width));
+			gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_HEIGHT, &PROP_UINT(view.height));
+			gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STRIDE, &PROP_UINT(view.width * bpp));
+			dst_pck = gf_filter_pck_new_alloc(ctx->opid, view.width * view.height * bpp, &output);
+			if (!dst_pck)
+			{
+				free(view.rgb);
+				gf_filter_pid_drop_packet(ctx->ipid);
+				return GF_OUT_OF_MEM;
+			}
+			if (bpp == 3)
+				memcpy(output, view.rgb, (size_t)view.width * view.height * 3);
+			else
+				for (i = 0; i < view.width * view.height; i++)
+				{
+					memcpy(output + (size_t)i * 4, view.rgb + (size_t)i * 3, 3);
+					output[(size_t)i * 4 + 3] = 255;
+				}
+			free(view.rgb);
+			gf_filter_pck_merge_properties(pck, dst_pck);
+			gf_filter_pck_set_dependency_flags(dst_pck, 0);
+			gf_filter_pck_send(dst_pck);
+			gf_filter_pid_drop_packet(ctx->ipid);
+			return GF_OK;
+		}
+	}
+
 	width = height = 0;
 	TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &width);
 	TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &height);
 
-	if (!width || !height)
+	/* (four bytes a pixel, which must fit in 32 bits) */
+	if (!width || !height || (u64)width * height > 1u << 28)
 	{
 		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[TIFF] invalid image dimensions\n"));
 		TIFFClose(tif);

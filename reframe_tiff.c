@@ -181,8 +181,9 @@ static const char *rftiff_probe_data(const u8 *data, u32 size, GF_FilterProbeSco
 	if (size < 4)
 		return NULL;
 
-	if ((data[0] == 'I' && data[1] == 'I' && data[2] == 0x2A && data[3] == 0x00) ||
-		(data[0] == 'M' && data[1] == 'M' && data[2] == 0x00 && data[3] == 0x2A))
+	/* 42 for TIFF, 43 for BigTIFF */
+	if ((data[0] == 'I' && data[1] == 'I' && (data[2] == 0x2A || data[2] == 0x2B) && data[3] == 0x00) ||
+		(data[0] == 'M' && data[1] == 'M' && data[2] == 0x00 && (data[3] == 0x2A || data[3] == 0x2B)))
 	{
 		*score = GF_FPROBE_SUPPORTED;
 		return "image/tiff";
